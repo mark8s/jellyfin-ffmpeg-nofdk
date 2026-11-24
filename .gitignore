@@ -1,0 +1,6 @@
+﻿.cache/
+builder/.cache/
+builder/artifacts/
+*.tar
+*.tar.xz
+.DS_Store
