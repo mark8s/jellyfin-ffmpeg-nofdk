@@ -1,0 +1,243 @@
+diff --git a/builder/generate.sh b/builder/generate.sh
+index 1a7a968..bea4acd 100644
+--- a/builder/generate.sh
++++ b/builder/generate.sh
+@@ -28,6 +28,10 @@ to_df() {
+ 
+ to_df "FROM ${REGISTRY}/${REPO}/base-${TARGET}:latest AS base"
+ to_df "ENV TARGET=$TARGET VARIANT=$VARIANT REPO=$REPO ADDINS_STR=$ADDINS_STR GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60"
++# ZimaOS/Windows sync can drop +x on helper scripts copied into base images
++to_df "RUN chmod a+x /usr/bin/run_stage /usr/bin/retry-tool /usr/bin/git-mini-clone /usr/bin/check-wget /usr/bin/gen-implib 2>/dev/null || true; find /usr/bin -maxdepth 1 -type f -name '*implib*' -exec chmod a+x {} + 2>/dev/null || true"
++# Refresh network helpers without rebuilding base-linux64/ct-ng
++to_df "RUN --mount=src=images/base/git-mini-clone.github.sh,dst=/tmp/git-mini-clone.sh --mount=src=images/base/retry-tool.sh,dst=/tmp/retry-tool.sh cp /tmp/git-mini-clone.sh /usr/bin/git-mini-clone && cp /tmp/retry-tool.sh /usr/bin/retry-tool && chmod a+x /usr/bin/git-mini-clone /usr/bin/retry-tool"
+ 
+ for addin in "${ADDINS[@]}"; do
+ (
+@@ -37,7 +41,7 @@ for addin in "${ADDINS[@]}"; do
+ done
+ 
+ PREVLAYER="base"
+-for ID in $(ls -1d scripts.d/??-* | sed -s 's|^.*/\(..\).*|\1|' | sort -u); do
++for ID in $(ls -1d scripts.d/??-* | sed 's|^.*/\(..\).*|\1|' | sort -u); do
+     LAYER="layer-$ID"
+ 
+     for STAGE in scripts.d/$ID-*; do
+diff --git a/builder/images/base-linux64/Dockerfile b/builder/images/base-linux64/Dockerfile
+index 0af1d29..c039bc6 100644
+--- a/builder/images/base-linux64/Dockerfile
++++ b/builder/images/base-linux64/Dockerfile
+@@ -1,15 +1,32 @@
+ ARG GH_REPO=ghcr.io/jellyfin/jellyfin-ffmpeg
+ FROM $GH_REPO/base:latest
+ 
++# Force proxy inside RUN so ct-ng/wget use the SSH-forwarded Clash proxy
++ARG HTTP_PROXY=http://127.0.0.1:18097
++ARG HTTPS_PROXY=http://127.0.0.1:18097
++ENV http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY HTTP_PROXY=$HTTP_PROXY HTTPS_PROXY=$HTTPS_PROXY \
++    ALL_PROXY=$HTTP_PROXY all_proxy=$HTTP_PROXY
+ RUN --mount=src=ct-ng-config,dst=/.config \
+-    git clone --filter=blob:none https://github.com/crosstool-ng/crosstool-ng.git /ct-ng && cd /ct-ng && \
+-    rm -rf packages/linux/*/chksum && \
+-    ./bootstrap && \
+-    ./configure --enable-local && \
+-    make -j$(nproc) && \
+-    cp /.config .config && \
+-    ./ct-ng build && \
+-    cd / && \
++    --mount=src=crosstool-ng-185f348.tar.gz,dst=/tmp/crosstool-ng.tar.gz \
++    --mount=src=ctng-tarballs,dst=/prefetch-tarballs \
++    set -eux; \
++    mkdir -p /ct-ng; \
++    tar -xzf /tmp/crosstool-ng.tar.gz -C /ct-ng; \
++    cd /ct-ng; \
++    chmod -R a+rX .; \
++    sed -i 's/\r$//' bootstrap configure ct-ng.in 2>/dev/null || true; \
++    chmod +x bootstrap; \
++    rm -rf packages/linux/*/chksum; \
++    ./bootstrap; \
++    ./configure --enable-local; \
++    make -j"$(nproc)"; \
++    cp /.config .config; \
++    export HOME=/root; \
++    mkdir -p /root/src; \
++    if [ -d /prefetch-tarballs ]; then cp -a /prefetch-tarballs/. /root/src/; fi; \
++    ./ct-ng build; \
++    test -d /opt/ct-ng; \
++    cd /; \
+     rm -rf ct-ng
+ 
+ # Prepare "cross" environment to heavily favour static builds
+@@ -38,6 +55,7 @@ ADD toolchain.cmake /toolchain.cmake
+ ADD cross.meson /cross.meson
+ 
+ ADD gen-implib.sh /usr/bin/gen-implib
++RUN chmod +x /usr/bin/gen-implib
+ RUN git clone --filter=blob:none --depth=1 https://github.com/yugr/Implib.so /opt/implib
+ 
+ ENV FFBUILD_TOOLCHAIN=x86_64-ffbuild-linux-gnu
+diff --git a/builder/images/base/Dockerfile b/builder/images/base/Dockerfile
+index 9a4ac3b..8f5fb6d 100644
+--- a/builder/images/base/Dockerfile
++++ b/builder/images/base/Dockerfile
+@@ -20,9 +20,24 @@ RUN \
+     git config --global user.name "Builder" && \
+     git config --global advice.detachedHead false
+ 
+-ENV CARGO_HOME="/opt/cargo" RUSTUP_HOME="/opt/rustup" PATH="/opt/cargo/bin:${PATH}"
+-RUN curl https://sh.rustup.rs -sSf | bash -s -- -y --no-modify-path
++ENV CARGO_HOME="/opt/cargo" RUSTUP_HOME="/opt/rustup" PATH="/opt/cargo/bin:${PATH}" \
++    RUSTUP_DIST_SERVER="https://mirrors.ustc.edu.cn/rust-static" \
++    RUSTUP_UPDATE_ROOT="https://mirrors.ustc.edu.cn/rust-static/rustup"
++RUN curl https://mirrors.ustc.edu.cn/rust-static/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init \
++    && chmod +x /tmp/rustup-init \
++    && /tmp/rustup-init -y --no-modify-path \
++    && rm -f /tmp/rustup-init
++RUN mkdir -p /opt/cargo && printf '%s\n' \
++    '[source.crates-io]' \
++    'replace-with = "ustc"' \
++    '[source.ustc]' \
++    'registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"' \
++    > /opt/cargo/config.toml
+ RUN cargo install --locked cargo-c && rm -rf "${CARGO_HOME}"/registry "${CARGO_HOME}"/git
+ 
+ RUN --mount=src=.,dst=/input \
+-    for s in /input/*.sh; do cp $s /usr/bin/$(echo $s | sed -e 's|.*/||' -e 's/\.sh$//'); done
++    for s in /input/*.sh; do \
++        n="$(echo "$s" | sed -e 's|.*/||' -e 's/\.sh$//')"; \
++        cp "$s" "/usr/bin/$n"; \
++        chmod +x "/usr/bin/$n"; \
++    done
+diff --git a/builder/images/base/git-mini-clone.github.sh b/builder/images/base/git-mini-clone.github.sh
+new file mode 100644
+index 0000000..475f722
+--- /dev/null
++++ b/builder/images/base/git-mini-clone.github.sh
+@@ -0,0 +1,65 @@
++#!/bin/bash
++set -xe
++REPO="$1"
++REF="$2"
++DEST="$3"
++
++git_fetch_clone() {
++    rm -rf "$DEST"
++    git init "$DEST"
++    git -C "$DEST" remote add origin "$REPO"
++    if [[ -n "${http_proxy:-${HTTP_PROXY:-}}" ]]; then
++        git -C "$DEST" config http.proxy "${http_proxy:-$HTTP_PROXY}"
++        git -C "$DEST" config https.proxy "${https_proxy:-${HTTPS_PROXY:-${http_proxy:-$HTTP_PROXY}}}"
++    fi
++    retry-tool git -C "$DEST" fetch --depth=1 origin "$REF"
++    git -C "$DEST" config advice.detachedHead false
++    git -C "$DEST" checkout FETCH_HEAD
++}
++
++# Prefer GitHub archive/codeload via wget (honours http_proxy); git fetch is flaky here.
++if [[ "$REPO" =~ ^https://github.com/([^/]+)/([^/]+) ]]; then
++    OWNER="${BASH_REMATCH[1]}"
++    NAME="${BASH_REMATCH[2]}"
++    NAME="${NAME%.git}"
++    mkdir -p "$DEST"
++    GOT_ARCHIVE=0
++    for ARCHIVE in \
++        "https://codeload.github.com/${OWNER}/${NAME}/tar.gz/${REF}" \
++        "https://github.com/${OWNER}/${NAME}/archive/${REF}.tar.gz"
++    do
++        rm -f /tmp/git-mini-clone.tgz
++        if retry-tool wget --tries=3 -T 180 -O /tmp/git-mini-clone.tgz "$ARCHIVE"; then
++            if tar tzf /tmp/git-mini-clone.tgz >/dev/null 2>&1; then
++                tar xzf /tmp/git-mini-clone.tgz -C "$DEST" --strip-components=1
++                rm -f /tmp/git-mini-clone.tgz
++                GOT_ARCHIVE=1
++                break
++            fi
++        fi
++    done
++    rm -f /tmp/git-mini-clone.tgz
++
++    if [[ "$GOT_ARCHIVE" -eq 1 ]]; then
++        git -C "$DEST" init
++        git -C "$DEST" config user.email "builder@localhost"
++        git -C "$DEST" config user.name "Builder"
++        if [[ -n "${http_proxy:-${HTTP_PROXY:-}}" ]]; then
++            git -C "$DEST" config http.proxy "${http_proxy:-$HTTP_PROXY}"
++            git -C "$DEST" config https.proxy "${https_proxy:-${HTTPS_PROXY:-${http_proxy:-$HTTP_PROXY}}}"
++        fi
++        git -C "$DEST" add -A
++        git -C "$DEST" commit -m "tarball ${REF}" --quiet
++        # If the project declares submodules, try to fetch them; otherwise keep tarball tree.
++        if [[ -f "$DEST/.gitmodules" ]] && grep -q 'path =' "$DEST/.gitmodules"; then
++            if ! retry-tool git -C "$DEST" submodule update --init --recursive --depth=1; then
++                echo "submodule update from tarball failed; falling back to git fetch"
++                git_fetch_clone
++            fi
++        fi
++        exit 0
++    fi
++    echo "GitHub archive download failed; falling back to git fetch"
++fi
++
++git_fetch_clone
+diff --git a/builder/makeimage.sh b/builder/makeimage.sh
+index bbbd4cd..95d1f43 100644
+--- a/builder/makeimage.sh
++++ b/builder/makeimage.sh
+@@ -15,6 +15,12 @@ docker buildx inspect ffbuilder &>/dev/null || docker buildx create \
+     --name ffbuilder \
+     --config "$TMPCFG" \
+     --driver-opt network=host \
++    --driver-opt env.http_proxy=http://127.0.0.1:18097 \
++    --driver-opt env.https_proxy=http://127.0.0.1:18097 \
++    --driver-opt env.HTTP_PROXY=http://127.0.0.1:18097 \
++    --driver-opt env.HTTPS_PROXY=http://127.0.0.1:18097 \
++    --driver-opt env.ALL_PROXY=http://127.0.0.1:18097 \
++    --driver-opt env.all_proxy=http://127.0.0.1:18097 \
+     --driver-opt env.BUILDKIT_STEP_LOG_MAX_SIZE=-1 \
+     --driver-opt env.BUILDKIT_STEP_LOG_MAX_SPEED=-1
+ 
+diff --git a/builder/scripts.d/25-openssl.sh b/builder/scripts.d/25-openssl.sh
+index 829fe4c..2c28088 100644
+--- a/builder/scripts.d/25-openssl.sh
++++ b/builder/scripts.d/25-openssl.sh
+@@ -11,7 +11,8 @@ ffbuild_enabled() {
+ ffbuild_dockerbuild() {
+     git-mini-clone "$SCRIPT_REPO" "$SCRIPT_COMMIT" openssl
+     cd openssl
+-    git submodule update --init --recursive --depth=1
++    # Submodules are optional for our static no-tests build; ignore if unavailable (e.g. tarball clone)
++    git submodule update --init --recursive --depth=1 || true
+ 
+     local myconf=(
+         threads
+diff --git a/builder/scripts.d/50-amf.sh b/builder/scripts.d/50-amf.sh
+index 8522eb0..fb83d35 100644
+--- a/builder/scripts.d/50-amf.sh
++++ b/builder/scripts.d/50-amf.sh
+@@ -2,6 +2,7 @@
+ 
+ SCRIPT_REPO="https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git"
+ SCRIPT_COMMIT="eadd00804d5f7e5cd8c85d540073198312870776"
++AMF_TARBALL="AMF-${SCRIPT_COMMIT}.tar.gz"
+ 
+ ffbuild_enabled() {
+     [[ $TARGET == mac* ]] && return -1
+@@ -9,8 +10,18 @@ ffbuild_enabled() {
+     return 0
+ }
+ 
++ffbuild_dockerstage() {
++    to_df "RUN --mount=src=${SELF},dst=/stage.sh --mount=src=prefetch,dst=/prefetch run_stage /stage.sh"
++}
++
+ ffbuild_dockerbuild() {
+-    git-mini-clone "$SCRIPT_REPO" "$SCRIPT_COMMIT" amf
++    # Prefer prefetched GitHub archive — git fetch via Clash is flaky on this host.
++    if [[ -f "/prefetch/${AMF_TARBALL}" ]]; then
++        mkdir -p amf
++        tar xzf "/prefetch/${AMF_TARBALL}" -C amf --strip-components=1
++    else
++        git-mini-clone "$SCRIPT_REPO" "$SCRIPT_COMMIT" amf
++    fi
+     cd amf
+ 
+     mkdir -p "$FFBUILD_PREFIX"/include
