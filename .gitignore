@@ -4,3 +4,4 @@ builder/artifacts/
 *.tar
 *.tar.xz
 .DS_Store
+builder/prefetch/AMF-*.tar.gz

@@ -67,7 +67,6 @@ cat <<EOF >"$BUILD_SCRIPT"
 
     ./configure --prefix=/ffbuild/prefix \
         \$FFBUILD_TARGET_FLAGS \
-        --extra-version="Jellyfin" \
         --extra-cflags='$FF_CFLAGS' \
         --extra-cxxflags='$FF_CXXFLAGS' \
         --extra-ldflags='$FF_LDFLAGS' \

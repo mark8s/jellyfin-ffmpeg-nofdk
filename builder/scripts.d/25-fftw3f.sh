@@ -12,7 +12,9 @@ ffbuild_enabled() {
 }
 
 ffbuild_dockerbuild() {
-    git-mini-clone "$SCRIPT_REPO" "$SCRIPT_COMMIT_PINNED" fftw3f
+    # Upstream referenced an undefined $SCRIPT_COMMIT_PINNED here, which resolved to an
+    # empty ref (404 on the archive URL, then an unpinned fetch of the default branch).
+    git-mini-clone "$SCRIPT_REPO" "$SCRIPT_COMMIT" fftw3f
     cd fftw3f
 
     local myconf=(

@@ -10,7 +10,13 @@ ffbuild_enabled() {
 ffbuild_dockerbuild() {
     git-mini-clone "$SCRIPT_REPO" "$SCRIPT_COMMIT" zimg
     cd zimg
-    git submodule update --init --recursive --depth=1
+    # git-mini-clone fetches a GitHub archive, which has no submodule gitlinks, so
+    # "git submodule update" is a silent no-op and graphengine/ stays empty
+    # (make: No rule to make target 'graphengine/graphengine/cpuinfo.cpp').
+    # Fetch the graphengine commit pinned by this zimg commit explicitly.
+    # (The test/extra/googletest submodule is only needed for tests and is skipped.)
+    rm -rf graphengine
+    git-mini-clone "https://github.com/sekrit-twc/graphengine.git" "f06d7cb4d589ea4657f01b13613efb7437c8ecda" graphengine
 
     ./autogen.sh
 
